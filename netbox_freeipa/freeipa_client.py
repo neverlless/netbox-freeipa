@@ -709,61 +709,76 @@ class FreeIPAClient:
                     logger.error(f"Error getting DNS records for zone {zone.zone_name}: {str(e)}")
             
             # Second pass: batch database operations
-            with transaction.atomic():
-                # Get all existing records for all zones in one query
-                zone_ids = [zone.id for zone in zones]
-                existing_records_qs = FreeIPADNSRecord.objects.filter(dns_zone_id__in=zone_ids).select_related('dns_zone', 'host')
+            # Get all existing records for all zones in one query (OUTSIDE transaction)
+            zone_ids = [zone.id for zone in zones]
+            existing_records_qs = FreeIPADNSRecord.objects.filter(dns_zone_id__in=zone_ids).select_related('dns_zone', 'host')
+            
+            # Create lookup dict for existing records
+            existing_records = {}
+            for rec in existing_records_qs:
+                key = (rec.dns_zone_id, rec.record_name, rec.record_type, rec.record_value)
+                existing_records[key] = rec
+            
+            logger.debug(f"Found {len(existing_records)} existing DNS records")
+            
+            records_to_create = []
+            records_to_update = []
+            seen_keys = set()  # Track keys we've already processed
+            
+            # Process all parsed records
+            for record_data in all_parsed_records:
+                zone = record_data['zone']
+                record_name = record_data['record_name']
+                record_type = record_data['record_type']
+                record_value = record_data['record_value']
+                host = record_data['host']
                 
-                # Create lookup dict for existing records
-                existing_records = {}
-                for rec in existing_records_qs:
-                    key = (rec.dns_zone_id, rec.record_name, rec.record_type, rec.record_value)
-                    existing_records[key] = rec
+                record_key = (zone.id, record_name, record_type, record_value)
                 
-                logger.debug(f"Found {len(existing_records)} existing DNS records")
+                # Skip if we've already processed this exact record (deduplication)
+                if record_key in seen_keys:
+                    continue
+                seen_keys.add(record_key)
                 
-                records_to_create = []
-                records_to_update = []
-                
-                # Process all parsed records
-                for record_data in all_parsed_records:
-                    zone = record_data['zone']
-                    record_name = record_data['record_name']
-                    record_type = record_data['record_type']
-                    record_value = record_data['record_value']
-                    host = record_data['host']
-                    
-                    record_key = (zone.id, record_name, record_type, record_value)
-                    
-                    if record_key in existing_records:
-                        # Update if host changed
-                        existing_record = existing_records[record_key]
-                        if existing_record.host != host:
-                            existing_record.host = host
-                            records_to_update.append(existing_record)
-                    else:
-                        # Create new record
-                        records_to_create.append(FreeIPADNSRecord(
-                            dns_zone=zone,
-                            record_name=record_name,
-                            record_type=record_type,
-                            record_value=record_value,
-                            host=host
-                        ))
-                
-                # Bulk create new records
-                if records_to_create:
-                    try:
-                        FreeIPADNSRecord.objects.bulk_create(records_to_create, batch_size=500)
+                if record_key in existing_records:
+                    # Update if host changed
+                    existing_record = existing_records[record_key]
+                    if existing_record.host != host:
+                        existing_record.host = host
+                        records_to_update.append(existing_record)
+                    # Mark as still exists
+                    all_record_keys.add(record_key)
+                else:
+                    # Create new record
+                    records_to_create.append(FreeIPADNSRecord(
+                        dns_zone=zone,
+                        record_name=record_name,
+                        record_type=record_type,
+                        record_value=record_value,
+                        host=host
+                    ))
+                    all_record_keys.add(record_key)
+            
+            # Now perform database operations in separate transactions for safety
+            # Bulk create new records
+            if records_to_create:
+                try:
+                    with transaction.atomic():
+                        FreeIPADNSRecord.objects.bulk_create(
+                            records_to_create, 
+                            batch_size=500,
+                            ignore_conflicts=True  # Skip duplicates if they appear
+                        )
                         stats['created'] = len(records_to_create)
                         logger.info(f"Bulk created {stats['created']} DNS records")
-                    except Exception as e:
-                        stats['errors'] += len(records_to_create)
-                        logger.error(f"Error bulk creating DNS records: {str(e)}")
-                
-                # Bulk update existing records
-                if records_to_update:
-                    try:
+                except Exception as e:
+                    stats['errors'] += len(records_to_create)
+                    logger.error(f"Error bulk creating DNS records: {str(e)}")
+            
+            # Bulk update existing records
+            if records_to_update:
+                try:
+                    with transaction.atomic():
                         FreeIPADNSRecord.objects.bulk_update(
                             records_to_update,
                             ['host'],
@@ -771,32 +786,37 @@ class FreeIPAClient:
                         )
                         stats['updated'] = len(records_to_update)
                         logger.info(f"Bulk updated {stats['updated']} DNS records")
-                    except Exception as e:
-                        stats['errors'] += len(records_to_update)
-                        logger.error(f"Error bulk updating DNS records: {str(e)}")
-                
-                # Delete records that no longer exist in FreeIPA
-                # Build Q objects for exclusion
-                from django.db.models import Q
-                exclude_q = Q(pk__in=[])  # Start with empty Q
-                
-                for zone_id, record_name, record_type, record_value in all_record_keys:
-                    exclude_q |= Q(
-                        dns_zone_id=zone_id,
-                        record_name=record_name,
-                        record_type=record_type,
-                        record_value=record_value
-                    )
-                
-                if all_record_keys:
-                    deleted_count = FreeIPADNSRecord.objects.exclude(exclude_q).delete()[0]
-                else:
-                    deleted_count = FreeIPADNSRecord.objects.all().delete()[0]
-                
-                stats['deleted'] = deleted_count
+                except Exception as e:
+                    stats['errors'] += len(records_to_update)
+                    logger.error(f"Error bulk updating DNS records: {str(e)}")
             
-            if deleted_count > 0:
-                logger.info(f"Deleted {deleted_count} DNS records no longer in FreeIPA")
+            # Delete records that no longer exist in FreeIPA
+            try:
+                with transaction.atomic():
+                    # Build Q objects for exclusion
+                    from django.db.models import Q
+                    exclude_q = Q(pk__in=[])  # Start with empty Q
+                    
+                    for zone_id, record_name, record_type, record_value in all_record_keys:
+                        exclude_q |= Q(
+                            dns_zone_id=zone_id,
+                            record_name=record_name,
+                            record_type=record_type,
+                            record_value=record_value
+                        )
+                    
+                    if all_record_keys:
+                        deleted_count = FreeIPADNSRecord.objects.exclude(exclude_q).delete()[0]
+                    else:
+                        deleted_count = FreeIPADNSRecord.objects.all().delete()[0]
+                    
+                    stats['deleted'] = deleted_count
+                    
+                    if deleted_count > 0:
+                        logger.info(f"Deleted {deleted_count} DNS records no longer in FreeIPA")
+            except Exception as e:
+                stats['deleted'] = 0
+                logger.error(f"Error deleting old DNS records: {str(e)}")
             
             logger.info(
                 f"DNS record sync completed: {stats['created']} created, "

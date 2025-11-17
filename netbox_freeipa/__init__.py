@@ -2,7 +2,7 @@
 
 from netbox.plugins import PluginConfig
 
-__version__ = '0.2.9'
+__version__ = '0.3.0'
 
 
 class NetBoxFreeIPAConfig(PluginConfig):
